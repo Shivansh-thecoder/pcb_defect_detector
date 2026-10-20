@@ -1,189 +1,111 @@
-# PCB Defect Detector
+# PCB Defect Inspector
 
-A computer vision system that detects and classifies manufacturing defects in PCB (Printed Circuit Board) images using a **CNN built from scratch** in PyTorch, with a live Gradio web interface for real-time inference.
+A reproducible computer-vision project for **multi-label PCB defect classification**, built with a compact CNN from scratch in PyTorch and a Gradio inspection demo. Designed around electronics inspection problems and sound ML evaluation.
 
----
+Given a PCB image, the model scores six defect types independently. A board can contain multiple types. This is an **image-level classification baseline**: it does not predict bounding boxes, and its metrics are not comparable to DeepPCB's object-detection benchmark.
 
-## Demo
+**Status:** the software pipeline is tested, including a tiny real-data smoke run. A full retrained benchmark is not yet available. The legacy seven-class model and its reported 84% accuracy are not valid evidence for this version.
 
-Upload any PCB image and get instant defect classification:
+## What makes this project useful
 
-```
-🔴 Open Circuit     — Confidence: 98.9%
-🟠 Short Circuit    — Confidence: 87.3%
-🟡 Mouse Bite       — Confidence: 91.2%
-✅ No Defect        — Confidence: 94.1%
-```
+- **Correct labels:** every annotation contributes to a six-element target. Clean template images have an all-zero target. Official annotation IDs map to Open Circuit, Short Circuit, Mouse Bite, Spur, Spurious Copper, and Pin Hole.
+- **Leakage controls:** split source-image directory groups before augmentation. Test/template pairs and related crops stay together in development splits. Reject shared pairs, paths, and identical decoded image content across splits.
+- **Independent validation:** training gets random flips and modest brightness/contrast changes; validation, test, and inference use the same deterministic preprocessing.
+- **Imbalance handling:** `BCEWithLogitsLoss` uses positive weights computed from training samples only. No duplicated oversampling. Missing positive classes are reported explicitly.
+- **Auditable experiments:** save seed, hyperparameters, class support, split membership, pixel hashes, Git revision/dirty state, training history, and a versioned best checkpoint. Choose checkpoints using validation macro F1, never test metrics.
+- **Honest evaluation:** report per-class precision/recall/F1/AP, macro/micro F1, exact-match accuracy, and per-class TP/FP/FN/TN. Compare with a constant training-label-prevalence baseline. Export image-level scores for error analysis.
+- **Practical demo:** upload an image, see multiple predicted defect types and model scores, and measure CPU preprocessing/inference time. Missing checkpoints produce an actionable message.
 
----
+## Quick start
 
-## What It Does
+Requires Python 3.12 and [uv](https://docs.astral.sh/uv/). The lockfile uses CPU PyTorch wheels; no GPU, credentials, or external service is required.
 
-PCB manufacturing requires every board to be inspected for defects before shipping. Manual inspection is slow and error-prone. This project automates defect detection using deep learning.
-
-```
-Input: PCB image
-         ↓
-   CNN (3 Conv layers)
-         ↓
-Output: Defect type + confidence score
-```
-
----
-
-## Defect Classes
-
-| Class | Defect | Description |
-|-------|--------|-------------|
-| 0 | Open Circuit | Break in copper trace |
-| 1 | Short Circuit | Unintended connection between traces |
-| 2 | Mouse Bite | Missing copper on board edge |
-| 3 | Spur | Extra copper protrusion |
-| 4 | Copper Protrusion | Excess copper on trace |
-| 5 | Pin Hole | Small hole in copper trace |
-| 6 | No Defect | Perfect PCB — no issues found |
-
----
-
-## Project Structure
-
-```
-pcb_defect_detector/
-│
-├── data/
-│   └── PCBData/          ← DeepPCB dataset
-│
-├── src/
-│   ├── dataset.py        ← Custom PyTorch Dataset with oversampling
-│   ├── transforms.py     ← Image augmentation pipeline
-│   ├── model.py          ← CNN architecture (from scratch)
-│   ├── train.py          ← Training loop with weighted loss + scheduler
-│   └── evaluate.py       ← Metrics, per-class accuracy, confusion matrix
-│
-├── results/
-│   ├── best_model.pth    ← Saved model weights
-│   └── confusion_matrix.png
-│
-├── app.py                ← Gradio web interface
-├── main.py               ← Entry point (train / eval modes)
-└── README.md
-```
-
----
-
-## CNN Architecture
-
-```
-Input (3 × 224 × 224)
-        ↓
-Conv2d(3→32)  + ReLU + MaxPool  →  32 × 112 × 112
-        ↓
-Conv2d(32→64) + ReLU + MaxPool  →  64 × 56 × 56
-        ↓
-Conv2d(64→128)+ ReLU + MaxPool  → 128 × 28 × 28
-        ↓
-Flatten → 100,352
-        ↓
-Linear(100352→256) + ReLU + Dropout(0.5)
-        ↓
-Linear(256→7)
-        ↓
-Output: 7 class scores
-```
-
-Total parameters: **25,785,158**
-
----
-
-## Key ML Challenges Solved
-
-**1. Severe Class Imbalance**
-```
-Original distribution:
-  Open Circuit:  838 samples (83% of data!)
-  Pin Hole:        6 samples (0.6%)
-
-Fix: Oversampling — repeated rare classes to 1000 samples each
-     with different augmentations every pass
-```
-
-**2. Model Always Predicting Majority Class**
-```
-Problem: Without fix, model predicted Open Circuit 100% of the time
-         achieving 94% accuracy by ignoring rare classes
-
-Fix: Weighted CrossEntropyLoss — rare class mistakes penalized more
-```
-
-**3. No "Normal" Class**
-```
-Problem: Model trained only on defective images
-         → always predicted a defect, even for perfect PCBs
-
-Fix: Added _temp.jpg images as Class 6 (No Defect)
-     → model now correctly identifies defect-free boards
-```
-
----
-
-## Training Details
-
-| Parameter | Value |
-|-----------|-------|
-| Optimizer | Adam |
-| Learning Rate | 0.0003 with ReduceLROnPlateau |
-| Batch Size | 32 |
-| Epochs | 40 |
-| GPU | NVIDIA RTX 4060 Laptop |
-| Augmentation | Flip, Rotate, ColorJitter, Affine |
-
----
-
-## How to Run
-
-**Install dependencies:**
 ```bash
-pip install torch torchvision opencv-python gradio scikit-learn seaborn matplotlib
+uv sync --locked
+uv run pytest -q
+uv run ruff check .
 ```
 
-**Train:**
+Obtain the [DeepPCB research dataset](https://github.com/tangsanli5201/DeepPCB), respecting its research-only use restriction:
+
 ```bash
-python main.py train
+git clone --depth 1 https://github.com/tangsanli5201/DeepPCB.git data/DeepPCB
 ```
 
-**Evaluate:**
+The dataset root must contain `trainval.txt`, `test.txt`, and the `group*/` directories. Each split row contains a base image path and annotation path; `_test` and `_temp` image names are derived from the base path. Missing images and malformed annotations are errors, not silently discarded examples.
+
+Train a baseline with a new output directory:
+
 ```bash
-python main.py eval
+uv run python main.py train \
+  --data-dir data/DeepPCB/PCBData \
+  --output-dir runs/baseline \
+  --epochs 40 --seed 42 --batch-size 32
 ```
 
-**Launch Gradio demo:**
+This holds out 20% of **source groups**, not 20% of image rows. Group sizes differ, so the image fraction may differ. The official test split is checked for overlap but is not used for training or checkpoint selection. CPU is the default; `--threads` controls CPU parallelism. `--device cuda` requires a separately installed compatible CUDA PyTorch environment.
+
+After fixing all training and threshold choices, evaluate once on the untouched official test set:
+
 ```bash
-python app.py
+uv run python main.py eval \
+  --data-dir data/DeepPCB/PCBData \
+  --checkpoint runs/baseline/best_model.pt \
+  --output-dir runs/baseline-test
 ```
-Then open `http://localhost:7860` in your browser.
 
----
+Output directories must be empty to protect previous experiment evidence. Use `--help` for custom split paths, validation fraction, patience, learning rate, and the fixed decision threshold. The default threshold is 0.5. If tuning it, use validation only and document the procedure before opening test results.
 
-## Dataset
+Launch the demo:
 
-[DeepPCB Dataset](https://github.com/tangsanli5201/DeepPCB) — 1000 training pairs, 500 test pairs, 6 defect types.
+```bash
+uv run python app.py --checkpoint runs/baseline/best_model.pt
+```
 
----
+The UI can start without weights; predictions require a checkpoint trained by this version. Legacy seven-class state dictionaries are rejected. “No defect score exceeds the threshold” is a model outcome, not certification that a board is defect-free. Sigmoid scores are not calibrated confidence estimates.
 
-## Skills Demonstrated
+## Architecture and decisions
 
-- CNN architecture design from scratch in PyTorch
-- Custom Dataset and DataLoader implementation
-- Class imbalance handling (oversampling + weighted loss)
-- Learning rate scheduling
-- GPU training with CUDA
-- Gradio web app deployment
-- Confusion matrix and per-class evaluation metrics
+`RGB → 3 × (Conv/ReLU/MaxPool) → adaptive 4×4 pooling → 128-unit dense layer → 6 logits`
 
----
+The CNN has **356,294 parameters**. Adaptive pooling replaces the original large flattened dense layer, reducing model storage and compute requirements. Inputs are resized to 224×224 and normalized identically during evaluation and inference. Training uses AdamW, a validation-driven learning-rate scheduler, and early stopping.
 
-## Author
+This intentionally simple baseline makes the experiment understandable. Resizing can erase small defects, and binarized templates may create shortcuts. A strong next experiment is a template-aware or patch-based approach that preserves small-defect detail; object localization would need a separate detection task and IoU-based evaluation.
 
-**Shivansh** — ECE + ML/AI enthusiast building at the intersection of hardware and intelligence.
+## Experiment artifacts
 
-[GitHub](https://github.com/Shivansh-thecoder)
+| Artifact | Purpose |
+|---|---|
+| `run.json` | Hyperparameters, environment details, source-group split manifests and image hashes |
+| `history.json` | Training loss and validation metrics by epoch |
+| `best_model.pt` | Best validation model, label order, preprocessing version, threshold and provenance |
+| `metrics.json` | Held-out metrics, per-class confusion counts, baseline comparison and source-group overlap |
+| `predictions.csv` | Ground truth and scores for every test image |
+
+Average precision is undefined for a class with no positives; it is stored as `null` and excluded from the reported mean with an explicit class count. Macro F1 includes all six classes with zero-division set to zero. Review class support before interpreting either aggregate.
+
+DeepPCB's official test split includes some source layouts shared with training. Evaluation rejects duplicate image pairs/content and reports shared source groups. Results on that split do **not** demonstrate generalization to entirely unseen PCB layouts. See the [model card](docs/MODEL_CARD.md) for further limits and a publication checklist.
+
+## Validation and portfolio use
+
+Run `uv run pytest -q` for regression tests covering label aggregation, group/pair leakage, duplicate image content, deterministic validation, invalid data, metrics, model shape, checkpoint compatibility, missing-model UX, and an end-to-end train/evaluate/predict cycle. Tests use small generated fixtures; they do not measure PCB accuracy. GitHub Actions runs lint and tests on pushes and pull requests.
+
+See [validation evidence](docs/VALIDATION.md) and [resume/interview notes](docs/PORTFOLIO.md). Use measured results only after a full held-out experiment. The old confusion-matrix image is retained in `results/` as a legacy artifact; it does not describe this pipeline.
+
+## Layout
+
+```text
+main.py                train/evaluate CLI
+app.py                 lazy-loading Gradio inspection UI
+src/dataset.py         strict annotations, source groups, overlap checks
+src/transforms.py      training and deterministic evaluation transforms
+src/model.py           compact CNN
+src/train.py           reproducible training and checkpoint selection
+src/evaluate.py        held-out evaluation and prediction export
+src/metrics.py         multi-label metrics
+src/checkpoint.py      checkpoint compatibility checks
+tests/                 regression and workflow tests
+docs/                  model card, validation, portfolio guidance
+```
+
+Dataset credit: [DeepPCB / On-line PCB Defect Detector On A New PCB Defect Dataset](https://github.com/tangsanli5201/DeepPCB). Dataset imagery and annotations are not distributed with this repository. Project author: [Shivansh](https://github.com/Shivansh-thecoder).

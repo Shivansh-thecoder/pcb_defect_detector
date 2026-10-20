@@ -1,100 +1,76 @@
-import torch
-import cv2
-import numpy as np
+"""Gradio demo with lazy loading and honest multi-label predictions."""
+
+import argparse
+from pathlib import Path
+import time
+
 import gradio as gr
-from torchvision import transforms
-from src.model import PCBDefectCNN
+import torch
 
-DEFECT_NAMES = [
-    'Open Circuit',
-    'Short Circuit',
-    'Mouse Bite',
-    'Spur',
-    'Copper Protrusion',
-    'Pin Hole',
-    'No Defect'
-]
+from src.checkpoint import load_checkpoint
+from src.dataset import DEFECT_NAMES
+from src.transforms import get_transforms
 
-DEFECT_COLORS = {
-    'Open Circuit':      '🔴',
-    'Short Circuit':     '🟠',
-    'Mouse Bite':        '🟡',
-    'Spur':              '🟢',
-    'Copper Protrusion': '🔵',
-    'Pin Hole':          '🟣',
-    'No Defect':         '✅'
-}
 
-device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-model  = PCBDefectCNN(num_classes=7)
-model.load_state_dict(torch.load(
-    'results/best_model.pth',
-    map_location=device,
-    weights_only=True
-))
-model = model.to(device)
-model.eval()
-print(f"Model loaded on {device}")
+class Predictor:
+    def __init__(self, checkpoint):
+        self.checkpoint = Path(checkpoint)
+        self.model = None
+        self.metadata = None
+        self.transform = get_transforms()[1]
 
-transform = transforms.Compose([
-    transforms.ToPILImage(),
-    transforms.ToTensor(),
-    transforms.Normalize(
-        [0.485, 0.456, 0.406],
-        [0.229, 0.224, 0.225]
-    )
-])
+    def predict(self, image):
+        if image is None:
+            raise gr.Error("Upload a PCB image first.")
+        if self.model is None:
+            try:
+                self.model, self.metadata = load_checkpoint(self.checkpoint)
+            except (FileNotFoundError, ValueError, RuntimeError) as error:
+                raise gr.Error(str(error)) from error
+        started = time.perf_counter()
+        tensor = self.transform(image.convert("RGB")).unsqueeze(0)
+        with torch.inference_mode():
+            scores = self.model(tensor).sigmoid()[0].tolist()
+        threshold = self.metadata["threshold"]
+        selected = [name for name, score in zip(DEFECT_NAMES, scores) if score >= threshold]
+        status = ", ".join(selected) if selected else "No defect score exceeds the threshold"
+        result = f"### {status}\n\nDecision threshold: {threshold:.2f}. Multiple types may be present.\n\n"
+        result += "| Defect type | Model score |\n|---|---:|\n"
+        for name, score in sorted(zip(DEFECT_NAMES, scores), key=lambda pair: pair[1], reverse=True):
+            result += f"| {name} | {score:.3f} |\n"
+        result += f"\nCPU preprocessing + inference: {(time.perf_counter() - started) * 1000:.1f} ms.\n\n"
+        result += "Scores are uncalibrated. A low score does not certify a board as defect-free."
+        return result
 
-def predict(image):
-    img    = np.array(image)
-    img    = cv2.resize(img, (224, 224))
-    tensor = transform(img).unsqueeze(0).to(device)
 
-    with torch.no_grad():
-        outputs = model(tensor)
-        probs   = torch.softmax(outputs, dim=1)[0]
+def create_app(checkpoint="runs/baseline/best_model.pt"):
+    predictor = Predictor(checkpoint)
+    with gr.Blocks(title="PCB Defect Inspector") as demo:
+        gr.Markdown(
+            "# PCB Defect Inspector\nA from-scratch CNN baseline for six defect types in DeepPCB images."
+        )
+        if not Path(checkpoint).is_file():
+            gr.Markdown(
+                "**Model unavailable.** Train a v2 model and restart with its checkpoint to enable predictions."
+            )
+        with gr.Row():
+            with gr.Column():
+                image_input = gr.Image(type="pil", image_mode="RGB", label="PCB image")
+                button = gr.Button("Inspect image", variant="primary")
+            output = gr.Markdown(label="Inspection result")
+        button.click(predictor.predict, inputs=image_input, outputs=output, api_name="predict")
+        gr.Markdown(
+            "Research demo for image-level classification. It does not locate defects or replace manufacturing inspection. "
+            "Performance must be measured on a held-out dataset; no verified benchmark is bundled."
+        )
+    return demo
 
-    pred_idx  = probs.argmax().item()
-    pred_name = DEFECT_NAMES[pred_idx]
-    pred_conf = probs[pred_idx].item() * 100
-    emoji     = DEFECT_COLORS[pred_name]
-
-    result  = f"## {emoji} {pred_name}\n"
-    result += f"**Confidence: {pred_conf:.1f}%**\n\n"
-    result += "---\n"
-    result += "### All Class Probabilities:\n"
-
-    sorted_probs = sorted(
-        enumerate(probs.tolist()),
-        key=lambda x: x[1],
-        reverse=True
-    )
-
-    for idx, prob in sorted_probs:
-        name   = DEFECT_NAMES[idx]
-        pct    = prob * 100
-        bar    = '█' * int(pct / 5) + '░' * (20 - int(pct / 5))
-        result += f"`{name:20s}` {bar} {pct:.1f}%\n"
-
-    return result
-
-with gr.Blocks(title="PCB Defect Detector") as app:
-
-    gr.Markdown("# 🔬 PCB Defect Detector")
-    gr.Markdown("Upload a PCB image to detect manufacturing defects using a CNN trained from scratch.")
-
-    with gr.Row():
-        with gr.Column():
-            image_input = gr.Image(type="pil", label="Upload PCB Image")
-            detect_btn  = gr.Button("🔍 Detect Defect", variant="primary")
-
-        with gr.Column():
-            output_text = gr.Markdown(label="Detection Result")
-
-    detect_btn.click(fn=predict, inputs=image_input, outputs=output_text)
-
-    gr.Markdown("---")
-    gr.Markdown("**Model:** CNN from scratch | **Dataset:** DeepPCB | **Classes:** 7 | **Accuracy:** 84%")
 
 if __name__ == "__main__":
-    app.launch()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--checkpoint", default="runs/baseline/best_model.pt")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=7860)
+    args = parser.parse_args()
+    torch.set_num_threads(2)
+    create_app(args.checkpoint).launch(server_name=args.host, server_port=args.port)

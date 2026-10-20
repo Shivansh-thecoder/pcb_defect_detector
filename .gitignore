@@ -9,3 +9,8 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Experiment artifacts and tool caches
+runs/
+.pytest_cache/
+.ruff_cache/

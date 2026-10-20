@@ -1,26 +1,26 @@
-import torch
+"""Small from-scratch CNN baseline for six independent defect labels."""
+
 import torch.nn as nn
-import torch.nn.functional as F
+
+ARCHITECTURE = "pcb-cnn-multilabel-v2"
+
 
 class PCBDefectCNN(nn.Module):
-    def __init__(self, num_classes=7):
+    def __init__(self):
         super().__init__()
-
-        self.conv1 = nn.Conv2d(3, 32, kernel_size=3, padding=1)
-        self.conv2 = nn.Conv2d(32, 64, kernel_size=3, padding=1)
-        self.conv3 = nn.Conv2d(64, 128, kernel_size=3, padding=1)
-        self.pool  = nn.MaxPool2d(2)
-
-        self.dropout = nn.Dropout(0.5)
-
-        self.fc1 = nn.Linear(128 * 28 * 28, 256)
-        self.fc2 = nn.Linear(256, num_classes)
+        layers = []
+        channels = (3, 32, 64, 128)
+        for incoming, outgoing in zip(channels, channels[1:]):
+            layers.extend([nn.Conv2d(incoming, outgoing, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2)])
+        self.features = nn.Sequential(*layers)
+        self.classifier = nn.Sequential(
+            nn.AdaptiveAvgPool2d((4, 4)),
+            nn.Flatten(),
+            nn.Linear(128 * 4 * 4, 128),
+            nn.ReLU(),
+            nn.Dropout(0.3),
+            nn.Linear(128, 6),
+        )
 
     def forward(self, x):
-        x = self.pool(F.relu(self.conv1(x)))
-        x = self.pool(F.relu(self.conv2(x)))
-        x = self.pool(F.relu(self.conv3(x)))
-        x = x.view(x.size(0), -1)
-        x = self.dropout(F.relu(self.fc1(x)))
-        x = self.fc2(x)
-        return x
+        return self.classifier(self.features(x))

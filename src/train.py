@@ -1,98 +1,151 @@
+"""Reproducible training with independent validation and portable artifacts."""
+
+import json
+from pathlib import Path
+import random
+import subprocess
+import warnings
+
+import numpy as np
 import torch
-import torch.nn as nn
-from torch.utils.data import DataLoader, random_split
+from torch.utils.data import DataLoader
+
+from .dataset import DEFECT_NAMES, assert_disjoint, image_hash, training_pos_weight
+from .metrics import classification_metrics
+from .model import ARCHITECTURE, PCBDefectCNN
+from .transforms import IMAGE_SIZE
 
 
-def get_class_weights(dataset, num_classes, device):
-    # extract labels only — no image loading
-    labels = [s[1] for s in dataset.samples]
-    counts = torch.zeros(num_classes)
-    for l in labels:
-        counts[l] += 1
-    print(f"\nClass distribution:")
-    for i, count in enumerate(counts):
-        print(f"  Class {i}: {int(count)} samples")
-    weights = 1.0 / (counts + 1e-6)
-    weights = weights / weights.sum() * num_classes
-    return weights.to(device)
+def seed_everything(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.deterministic = True
+    torch.use_deterministic_algorithms(True, warn_only=True)
 
 
-def train_model(model, dataset, epochs=40, batch_size=32, lr=0.0003):
+def manifest(samples):
+    return [
+        {
+            "image": str(s.image),
+            "pair_id": s.pair_id,
+            "group": s.group,
+            "labels": list(s.labels),
+            "pixel_sha256": image_hash(s.image),
+        }
+        for s in samples
+    ]
 
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    print(f"Training on: {device}")
-    model = model.to(device)
 
-    train_size = int(0.8 * len(dataset))
-    val_size   = len(dataset) - train_size
-    train_data, val_data = random_split(dataset, [train_size, val_size])
-    print(f"Train: {train_size} | Val: {val_size}")
+def predict_loader(model, loader, device):
+    targets, probabilities = [], []
+    model.eval()
+    with torch.inference_mode():
+        for images, labels in loader:
+            probabilities.append(model(images.to(device)).sigmoid().cpu().numpy())
+            targets.append(labels.numpy())
+    return np.concatenate(targets), np.concatenate(probabilities)
 
-    train_loader = DataLoader(train_data, batch_size=batch_size, shuffle=True)
-    val_loader   = DataLoader(val_data,   batch_size=batch_size, shuffle=False)
 
-    weights   = get_class_weights(dataset, num_classes=7, device=device)
-    print(f"\nClass weights: {weights.cpu().numpy().round(3)}")
-    criterion = nn.CrossEntropyLoss(weight=weights)
-
-    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode='max', patience=3, factor=0.5
-    )
-
-    best_val_acc = 0.0
-
-    for epoch in range(epochs):
-
+def train_model(
+    train_data,
+    val_data,
+    output_dir,
+    epochs=40,
+    batch_size=32,
+    lr=3e-4,
+    seed=42,
+    threshold=0.5,
+    device="cpu",
+    patience=8,
+):
+    if epochs < 1 or batch_size < 1 or lr <= 0 or patience < 1 or not 0 < threshold < 1:
+        raise ValueError("Invalid training hyperparameters")
+    assert_disjoint(train_data.samples, val_data.samples, require_groups=True)
+    output = Path(output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    # Preserve prior experiments instead of silently overwriting their evidence.
+    if any(output.iterdir()):
+        raise ValueError(f"Run directory must be empty: {output}")
+    seed_everything(seed)
+    model = PCBDefectCNN().to(device)
+    generator = torch.Generator().manual_seed(seed)
+    train_loader = DataLoader(train_data, batch_size=batch_size, shuffle=True, generator=generator)
+    val_loader = DataLoader(val_data, batch_size=batch_size)
+    pos_weight = training_pos_weight(train_data.samples)
+    support = np.asarray([s.labels for s in train_data.samples]).sum(axis=0)
+    if (support == 0).any():
+        warnings.warn(
+            "Training split has classes with no positive examples; inspect run.json support counts."
+        )
+    criterion = torch.nn.BCEWithLogitsLoss(pos_weight=pos_weight.to(device))
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="max", patience=3)
+    try:
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL
+        ).strip()
+        dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], text=True))
+    except (OSError, subprocess.CalledProcessError):
+        commit, dirty = None, None
+    config = {
+        "architecture": ARCHITECTURE,
+        "classes": list(DEFECT_NAMES),
+        "image_size": IMAGE_SIZE,
+        "threshold": threshold,
+        "seed": seed,
+        "epochs": epochs,
+        "batch_size": batch_size,
+        "learning_rate": lr,
+        "patience": patience,
+        "device": str(device),
+        "torch_version": str(torch.__version__),
+        "git_commit": commit,
+        "git_dirty": dirty,
+        "parameters": sum(p.numel() for p in model.parameters()),
+        "train_positive_support": support.tolist(),
+        "pos_weight": pos_weight.tolist(),
+        "splits": {"train": manifest(train_data.samples), "validation": manifest(val_data.samples)},
+    }
+    (output / "run.json").write_text(json.dumps(config, indent=2))
+    history, best, stale = [], -1.0, 0
+    for epoch in range(1, epochs + 1):
         model.train()
-        train_loss    = 0.0
-        train_correct = 0
-
-        for images, labels in train_loader:
-            images = images.to(device)
-            labels = labels.to(device)
-
-            optimizer.zero_grad()
-            outputs = model(images)
-            loss    = criterion(outputs, labels)
+        total_loss = 0.0
+        for images, targets in train_loader:
+            optimizer.zero_grad(set_to_none=True)
+            loss = criterion(model(images.to(device)), targets.to(device))
+            if not torch.isfinite(loss):
+                raise RuntimeError("Nonfinite training loss")
             loss.backward()
             optimizer.step()
-
-            train_loss    += loss.item()
-            predicted      = outputs.argmax(dim=1)
-            train_correct += (predicted == labels).sum().item()
-
-        model.eval()
-        val_loss    = 0.0
-        val_correct = 0
-
-        with torch.no_grad():
-            for images, labels in val_loader:
-                images  = images.to(device)
-                labels  = labels.to(device)
-                outputs = model(images)
-                loss    = criterion(outputs, labels)
-
-                val_loss    += loss.item()
-                predicted    = outputs.argmax(dim=1)
-                val_correct += (predicted == labels).sum().item()
-
-        train_acc  = train_correct / train_size * 100
-        val_acc    = val_correct   / val_size   * 100
-        current_lr = optimizer.param_groups[0]['lr']
-
-        print(f"Epoch {epoch+1:2d}/{epochs} | "
-              f"Train Loss: {train_loss/len(train_loader):.4f} | "
-              f"Train Acc: {train_acc:.1f}% | "
-              f"Val Acc: {val_acc:.1f}% | "
-              f"LR: {current_lr:.6f}")
-
-        scheduler.step(val_acc)
-
-        if val_acc > best_val_acc:
-            best_val_acc = val_acc
-            torch.save(model.state_dict(), 'results/best_model.pth')
-            print(f"  ✅ New best model saved! Val Acc: {val_acc:.1f}%")
-
-    print(f"\nTraining complete! Best Val Accuracy: {best_val_acc:.1f}%")
-    return model
+            total_loss += loss.item() * len(images)
+        targets, probabilities = predict_loader(model, val_loader, device)
+        metrics = classification_metrics(targets, probabilities, threshold)
+        score = metrics["macro_f1"]
+        history.append(
+            {
+                "epoch": epoch,
+                "train_loss": total_loss / len(train_data),
+                "validation": metrics,
+                "learning_rate": optimizer.param_groups[0]["lr"],
+            }
+        )
+        (output / "history.json").write_text(json.dumps(history, indent=2))
+        print(f"Epoch {epoch}/{epochs}: loss={history[-1]['train_loss']:.4f}, val macro F1={score:.4f}")
+        if score > best:
+            best, stale = score, 0
+            torch.save(
+                {**config, "state_dict": model.state_dict(), "best_epoch": epoch, "validation": metrics},
+                output / "best_model.pt",
+            )
+        else:
+            stale += 1
+        scheduler.step(score)
+        if stale >= patience:
+            print(f"Early stopping after {patience} epochs without improvement")
+            break
+    return output / "best_model.pt"
